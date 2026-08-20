@@ -1,4 +1,4 @@
-import os, json, datetime, pytz
+import os, json, datetime, threading, pytz
 from flask import Flask, request, abort
 from linebot.v3 import WebhookHandler
 from linebot.v3.messaging import Configuration, ApiClient, MessagingApi, PushMessageRequest, TextMessage
@@ -59,6 +59,10 @@ def push(text):
             messages=[TextMessage(text=text)]))
 
 # ─── Scheduler: reminder อัตโนมัติ ────────────────────────
+# จำว่านัดหมายไหนถูกส่งเตือนไปแล้ว เพื่อไม่ให้การตรวจทุก 5 นาทีส่งซ้ำ
+sent_reminders = set()
+reminder_lock = threading.Lock()
+
 def check_upcoming_events():
     """เตือนนัดที่จะถึงใน 30 นาที"""
     service = get_calendar_service()
@@ -72,9 +76,24 @@ def check_upcoming_events():
         start_str = e['start'].get('dateTime', '')
         if not start_str:
             continue
+
+        # Google Calendar ใช้ event id เดิมตลอด ถ้านัดเดิมถูกพบในการตรวจรอบถัดไป
+        # ให้ข้ามไป ไม่ส่งข้อความซ้ำ
+        reminder_key = (e.get('id'), start_str)
+        with reminder_lock:
+            if reminder_key in sent_reminders:
+                continue
+            sent_reminders.add(reminder_key)
+
         t = datetime.datetime.fromisoformat(start_str).astimezone(BKK).strftime('%H:%M')
         name = e.get('summary', '(ไม่มีชื่อ)')
-        push(f"⏰ อีก 30 นาที — {name} เวลา {t} น.\nเตรียมตัวได้เลยครับ!")
+        try:
+            push(f"⏰ อีก 30 นาที — {name} เวลา {t} น.\nเตรียมตัวได้เลยครับ!")
+        except Exception:
+            # ถ้าส่งไม่สำเร็จ ให้รอบถัดไปลองส่งใหม่ได้
+            with reminder_lock:
+                sent_reminders.discard(reminder_key)
+            raise
 
 def remind_if_start():
     push("🍽️ IF 16:8 — ถึงเวลากินได้แล้วครับ (Eating window เริ่ม)\nกินให้เสร็จก่อน 20:00 น.")
@@ -90,7 +109,15 @@ def morning_brief():
 
 # เริ่ม scheduler
 scheduler = BackgroundScheduler(timezone=BKK)
-scheduler.add_job(check_upcoming_events, 'interval', minutes=5)
+scheduler.add_job(
+    check_upcoming_events,
+    'interval',
+    minutes=5,
+    id='calendar_reminders',
+    max_instances=1,
+    coalesce=True,
+    replace_existing=True,
+)
 scheduler.add_job(morning_brief,    'cron', hour=7,  minute=0)
 scheduler.start()
 
